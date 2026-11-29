@@ -3,15 +3,12 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use crate::config::Config;
-use crate::dns::providers::validate_dns_input;
-use crate::dns::{test_dns_latency, DnsManager, DnsProvider, DEFAULT_PROVIDERS};
+use crate::dns::{test_dns_latency, validate_dns_input, DnsManager, DnsProvider};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppMode {
     Normal,
-    // collect display name.
     AddingCustomName,
-    // collect IP(s).
     AddingCustomIp,
 }
 
@@ -22,8 +19,8 @@ pub struct App {
     pub selected_index: usize,
     // Current active DNS primary IP (if detected).
     pub active_dns: Option<String>,
-    // Measured latency per provider id.
-    pub latencies: HashMap<&'static str, u64>,
+    // Measured latency per IP address.
+    pub latencies: HashMap<String, u64>,
     // Shared input buffer used by modal input modes.
     pub input_buffer: String,
     // Temporary storage between name and IP input steps.
@@ -42,19 +39,31 @@ pub struct App {
 impl App {
     pub fn new(show_help_footer: bool) -> Result<Self> {
         let config = Config::load().unwrap_or_default();
-
-        // Start with built-ins, then append persisted custom providers.
-        let mut providers: Vec<DnsProvider> = DEFAULT_PROVIDERS.to_vec();
-        providers.extend(config.get_custom_providers());
+        let mut providers = config.providers.clone();
 
         let dns_manager = DnsManager::new();
         let active_dns = dns_manager.get_current_dns().ok().flatten();
+
+        let mut selected_index = 0;
+        if let Some(ref current_ip) = active_dns {
+            for (p_idx, provider) in providers.iter_mut().enumerate() {
+                if let Some(prof_idx) = provider
+                    .profiles
+                    .iter()
+                    .position(|p| &p.primary == current_ip || &p.secondary == current_ip)
+                {
+                    provider.selected_profile_index = prof_idx;
+                    selected_index = p_idx;
+                    break;
+                }
+            }
+        }
 
         Ok(Self {
             running: true,
             mode: AppMode::Normal,
             providers,
-            selected_index: 0,
+            selected_index,
             active_dns,
             latencies: HashMap::new(),
             input_buffer: String::new(),
@@ -76,7 +85,6 @@ impl App {
             return;
         }
 
-        // Wrap around at the end.
         if self.selected_index >= self.providers.len() - 1 {
             self.selected_index = 0;
         } else {
@@ -89,11 +97,22 @@ impl App {
             return;
         }
 
-        // Wrap around at the beginning.
         if self.selected_index == 0 {
             self.selected_index = self.providers.len() - 1;
         } else {
             self.selected_index -= 1;
+        }
+    }
+
+    pub fn next_profile(&mut self) {
+        if let Some(provider) = self.providers.get_mut(self.selected_index) {
+            provider.next_profile();
+        }
+    }
+
+    pub fn previous_profile(&mut self) {
+        if let Some(provider) = self.providers.get_mut(self.selected_index) {
+            provider.previous_profile();
         }
     }
 
@@ -122,11 +141,21 @@ impl App {
         self.status_message = None;
 
         let dns_string = provider.dns_string();
+        let primary_ip = provider.primary().to_string();
+        let profile_name = provider
+            .active_profile()
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
 
         match self.dns_manager.set_dns(&dns_string) {
             Ok(()) => {
-                self.active_dns = Some(provider.primary.to_string());
-                self.show_message(format!("DNS changed to {}", provider.name), false);
+                self.active_dns = Some(primary_ip);
+                let label = if provider.profiles.len() > 1 && profile_name != "Default" {
+                    format!("{} ({})", provider.name, profile_name)
+                } else {
+                    provider.name
+                };
+                self.show_message(format!("DNS changed to {}", label), false);
             }
             Err(e) => {
                 self.show_message(format!("Failed to change DNS: {}", e), true);
@@ -163,14 +192,41 @@ impl App {
         }
     }
 
+    pub fn reload_config(&mut self) -> Result<()> {
+        let config = Config::load()?;
+        self.config = config;
+        self.providers = self.config.providers.clone();
+        if self.selected_index >= self.providers.len() && !self.providers.is_empty() {
+            self.selected_index = self.providers.len() - 1;
+        }
+        self.show_message("Configuration reloaded".to_string(), false);
+        Ok(())
+    }
+
+    pub fn reset_config_to_defaults(&mut self) {
+        match self.config.reset_to_defaults() {
+            Ok(()) => {
+                self.providers = self.config.providers.clone();
+                self.selected_index = 0;
+                self.show_message("Configuration reset to default template".to_string(), false);
+            }
+            Err(e) => {
+                self.show_message(format!("Failed to reset configuration: {}", e), true);
+            }
+        }
+    }
+
     pub fn test_all_latencies(&mut self) {
         self.is_loading = true;
         self.latencies.clear();
 
-        // Best-effort probing: skip providers that fail to respond.
         for provider in &self.providers {
-            if let Ok(ms) = test_dns_latency(provider.primary) {
-                self.latencies.insert(provider.id, ms);
+            for profile in &provider.profiles {
+                if !profile.primary.is_empty() && !self.latencies.contains_key(&profile.primary) {
+                    if let Ok(ms) = test_dns_latency(&profile.primary) {
+                        self.latencies.insert(profile.primary.clone(), ms);
+                    }
+                }
             }
         }
 
@@ -200,33 +256,27 @@ impl App {
                     return;
                 }
 
-                // Move to IP entry step.
                 self.temp_custom_name = self.input_buffer.trim().to_string();
                 self.input_buffer.clear();
                 self.mode = AppMode::AddingCustomIp;
             }
             AppMode::AddingCustomIp => match validate_dns_input(&self.input_buffer) {
                 Ok((primary, secondary)) => {
-                    // Add to in-memory list first for immediate UI feedback.
-                    let provider = DnsProvider::custom(
-                        self.temp_custom_name.clone(),
-                        primary.clone(),
-                        secondary.clone(),
-                    );
-                    self.providers.push(provider);
-
-                    // Persist in config for next app launch.
-                    if let Err(e) = self.config.add_custom_provider(
+                    match self.config.add_custom_provider(
                         self.temp_custom_name.clone(),
                         primary,
                         secondary,
                     ) {
-                        self.show_message(format!("Failed to save: {}", e), true);
-                    } else {
-                        self.show_message(
-                            format!("Added custom DNS: {}", self.temp_custom_name),
-                            false,
-                        );
+                        Ok(provider) => {
+                            self.providers.push(provider);
+                            self.show_message(
+                                format!("Added DNS provider: {}", self.temp_custom_name),
+                                false,
+                            );
+                        }
+                        Err(e) => {
+                            self.show_message(format!("Failed to save: {}", e), true);
+                        }
                     }
 
                     self.cancel_input();
@@ -246,39 +296,30 @@ impl App {
     }
 
     pub fn delete_selected(&mut self) {
-        let Some(provider) = self.selected_provider() else {
-            return;
-        };
-
-        // Guard built-in providers from deletion.
-        if !provider.is_custom {
-            self.show_message("Cannot delete built-in providers".to_string(), true);
+        if self.providers.is_empty() {
             return;
         }
 
-        let name = provider.name.to_string();
+        let name = self.providers[self.selected_index].name.clone();
 
-        match self.config.remove_custom_provider(&name) {
-            Ok(true) => {
+        match self.config.remove_provider_at(self.selected_index) {
+            Ok(Some(_)) => {
                 self.providers.remove(self.selected_index);
 
-                // Keep selection index valid after removal.
                 if self.selected_index >= self.providers.len() && self.selected_index > 0 {
                     self.selected_index -= 1;
                 }
 
                 self.show_message(format!("Deleted: {}", name), false);
             }
-            Ok(false) => {
-                self.show_message("Provider not found in config".to_string(), true);
-            }
+            Ok(None) => {}
             Err(e) => {
                 self.show_message(format!("Failed to delete: {}", e), true);
             }
         }
     }
 
-    fn show_message(&mut self, msg: String, is_error: bool) {
+    pub fn show_message(&mut self, msg: String, is_error: bool) {
         self.status_message = Some(msg);
         self.is_error = is_error;
         self.message_time = Some(Instant::now());
@@ -292,7 +333,6 @@ impl App {
 
     pub fn check_message_timeout(&mut self) {
         if let Some(time) = self.message_time {
-            // Auto-hide status messages after 3 seconds.
             if time.elapsed().as_secs() >= 3 {
                 self.dismiss_message();
             }

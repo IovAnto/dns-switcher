@@ -9,12 +9,12 @@ roughly 0% CPU while idle.
 
 ## Features
 
-- Switch between built-in DNS providers or your own custom entries
-- Latency test to see which resolver responds fastest before applying
-- Detects the current system DNS on startup
-- Add and remove custom providers from the interface
-- Reset back to the default configuration
-- Layout adapts to the terminal size; keyboard-driven, vim-style navigation
+- **Multi-profile DNS Support**: Switch between resolver variants (e.g., Cloudflare *Standard*, *Security*, and *Family*; AdGuard *Default* and *Family*) with a single keypress
+- **Unified TOML Configuration**: Full control over all presets and custom resolvers via `~/.config/dns-switcher/config.toml`
+- **In-App Config Editor**: Press `e` to edit configuration directly in `$EDITOR` with automatic live reloading
+- **Latency Testing**: Real-time probe to see which resolver responds fastest before applying
+- **Automatic Detection**: Detects the current active system DNS on startup
+- **Responsive Terminal UI**: Adapts smoothly to narrow or compact terminal windows; keyboard-driven, vim-friendly navigation
 
 ## Requirements
 
@@ -48,16 +48,30 @@ sudo install -Dm755 target/release/dns-switcher /usr/local/bin/dns-switcher
 dns-switcher
 ```
 
+### Keyboard Shortcuts
+
 | Key | Action |
 |-----|--------|
 | `↑` `↓` / `k` `j` | Move selection |
-| `Enter` | Apply the selected provider |
-| `t` | Latency test |
+| `←` `→` / `Tab` | Switch provider profile (e.g., Standard ↔ Security ↔ Family) |
+| `Enter` | Apply the selected provider and profile |
+| `t` | Run latency test |
+| `e` | Open `config.toml` in `$EDITOR` (live reloads on exit) |
 | `a` | Add a custom provider |
-| `d` | Delete the selected provider |
-| `r` | Reset DNS to default |
+| `d` / `Delete` | Delete the selected provider |
+| `r` | Reset DNS to ISP default |
+| `R` | Reset configuration file to default template |
 | `h` | Toggle help |
 | `q` / `Esc` | Quit |
+
+### CLI Options
+
+```bash
+dns-switcher --help           # Show CLI options
+dns-switcher --config         # Print path to config.toml
+dns-switcher --edit           # Open config.toml in $EDITOR directly
+dns-switcher --reset-config   # Reset config.toml to the default template
+```
 
 ## Built with
 

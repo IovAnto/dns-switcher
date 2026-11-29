@@ -1,80 +1,159 @@
-#[derive(Debug, Clone)]
-pub struct DnsProvider {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub primary: &'static str,
-    pub secondary: &'static str,
-    pub is_custom: bool,
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DnsProfile {
+    pub name: String,
+    pub primary: String,
+    #[serde(default)]
+    pub secondary: String,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
-impl DnsProvider {
-    /// Create custom DNS provider
-    pub fn custom(name: String, primary: String, secondary: String) -> Self {
-        // Leak strings to get 'static lifetime - acceptable for custom providers
-        let id: &'static str =
-            Box::leak(format!("custom_{}", name.to_lowercase().replace(' ', "_")).into_boxed_str());
-        let name: &'static str = Box::leak(name.into_boxed_str());
-        let primary: &'static str = Box::leak(primary.into_boxed_str());
-        let secondary: &'static str = Box::leak(secondary.into_boxed_str());
-
+impl DnsProfile {
+    #[cfg(test)]
+    pub fn new(
+        name: impl Into<String>,
+        primary: impl Into<String>,
+        secondary: impl Into<String>,
+        description: Option<String>,
+    ) -> Self {
         Self {
-            id,
-            name,
-            primary,
-            secondary,
-            is_custom: true,
+            name: name.into(),
+            primary: primary.into(),
+            secondary: secondary.into(),
+            description,
         }
     }
 
     /// Return DNS IPs formatted for backend commands
     pub fn dns_string(&self) -> String {
-        if self.secondary.is_empty() {
-            self.primary.to_string()
+        let p = self.primary.trim();
+        let s = self.secondary.trim();
+        if s.is_empty() {
+            p.to_string()
         } else {
-            format!("{} {}", self.primary, self.secondary)
+            format!("{} {}", p, s)
         }
     }
 }
 
-pub const DEFAULT_PROVIDERS: &[DnsProvider] = &[
-    DnsProvider {
-        id: "google",
-        name: "Google",
-        primary: "8.8.8.8",
-        secondary: "8.8.4.4",
-        is_custom: false,
-    },
-    DnsProvider {
-        id: "cloudflare",
-        name: "Cloudflare",
-        primary: "1.1.1.1",
-        secondary: "1.0.0.1",
-        is_custom: false,
-    },
-    DnsProvider {
-        id: "opendns",
-        name: "OpenDNS",
-        primary: "208.67.222.222",
-        secondary: "208.67.220.220",
-        is_custom: false,
-    },
-    DnsProvider {
-        id: "adguard",
-        name: "AdGuard",
-        primary: "94.140.14.14",
-        secondary: "94.140.15.15",
-        is_custom: false,
-    },
-    DnsProvider {
-        id: "quad9",
-        name: "Quad9",
-        primary: "9.9.9.9",
-        secondary: "149.112.112.112",
-        is_custom: false,
-    },
-];
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DnsProvider {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub profiles: Vec<DnsProfile>,
+    // For single-profile shorthand in TOML
+    #[serde(default)]
+    pub primary: Option<String>,
+    #[serde(default)]
+    pub secondary: Option<String>,
+    // Transient index for selected profile in UI
+    #[serde(skip)]
+    pub selected_profile_index: usize,
+}
 
-fn is_valid_ip(ip: &str) -> bool {
+impl DnsProvider {
+    /// Normalize provider: auto-generate id if empty, synthesize profile if top-level IPs provided.
+    pub fn normalize(&mut self) {
+        if self.id.trim().is_empty() {
+            self.id = self.name.to_lowercase().replace(' ', "_");
+        }
+
+        if self.profiles.is_empty() {
+            let primary = self.primary.take().unwrap_or_default();
+            let secondary = self.secondary.take().unwrap_or_default();
+            if !primary.trim().is_empty() {
+                self.profiles.push(DnsProfile {
+                    name: "Default".to_string(),
+                    primary,
+                    secondary,
+                    description: self.description.clone(),
+                });
+            }
+        }
+
+        if !self.profiles.is_empty() && self.selected_profile_index >= self.profiles.len() {
+            self.selected_profile_index = 0;
+        }
+    }
+
+    /// Create custom DNS provider with a default profile
+    pub fn custom(name: String, primary: String, secondary: String) -> Self {
+        let id = format!("custom_{}", name.to_lowercase().replace(' ', "_"));
+        let profile = DnsProfile {
+            name: "Default".to_string(),
+            primary,
+            secondary,
+            description: None,
+        };
+
+        Self {
+            id,
+            name,
+            description: None,
+            profiles: vec![profile],
+            primary: None,
+            secondary: None,
+            selected_profile_index: 0,
+        }
+    }
+
+    /// Return reference to currently active profile
+    pub fn active_profile(&self) -> Option<&DnsProfile> {
+        if self.profiles.is_empty() {
+            None
+        } else {
+            let idx = self.selected_profile_index.min(self.profiles.len() - 1);
+            Some(&self.profiles[idx])
+        }
+    }
+
+    /// Cycle to next profile
+    pub fn next_profile(&mut self) {
+        if self.profiles.len() > 1 {
+            self.selected_profile_index = (self.selected_profile_index + 1) % self.profiles.len();
+        }
+    }
+
+    /// Cycle to previous profile
+    pub fn previous_profile(&mut self) {
+        if self.profiles.len() > 1 {
+            if self.selected_profile_index == 0 {
+                self.selected_profile_index = self.profiles.len() - 1;
+            } else {
+                self.selected_profile_index -= 1;
+            }
+        }
+    }
+
+    /// Primary IP of the active profile
+    pub fn primary(&self) -> &str {
+        self.active_profile()
+            .map(|p| p.primary.as_str())
+            .unwrap_or("")
+    }
+
+    /// Secondary IP of the active profile
+    pub fn secondary(&self) -> &str {
+        self.active_profile()
+            .map(|p| p.secondary.as_str())
+            .unwrap_or("")
+    }
+
+    /// Return DNS IPs formatted for backend commands
+    pub fn dns_string(&self) -> String {
+        self.active_profile()
+            .map(|p| p.dns_string())
+            .unwrap_or_default()
+    }
+}
+
+pub fn is_valid_ip(ip: &str) -> bool {
     let parts: Vec<&str> = ip.split('.').collect();
     if parts.len() != 4 {
         return false;
@@ -111,5 +190,47 @@ pub fn validate_dns_input(input: &str) -> Result<(String, String), &'static str>
             }
         }
         _ => Err("Enter one or two IP addresses separated by space"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_profile_dns_string() {
+        let p1 = DnsProfile::new("Test", "1.1.1.1", "1.0.0.1", None);
+        assert_eq!(p1.dns_string(), "1.1.1.1 1.0.0.1");
+
+        let p2 = DnsProfile::new("Single", "8.8.8.8", "", None);
+        assert_eq!(p2.dns_string(), "8.8.8.8");
+    }
+
+    #[test]
+    fn test_provider_normalize_and_cycle() {
+        let mut provider = DnsProvider {
+            id: String::new(),
+            name: "Cloudflare".to_string(),
+            description: None,
+            profiles: vec![
+                DnsProfile::new("Standard", "1.1.1.1", "1.0.0.1", None),
+                DnsProfile::new("Security", "1.1.1.2", "1.0.0.2", None),
+            ],
+            primary: None,
+            secondary: None,
+            selected_profile_index: 0,
+        };
+        provider.normalize();
+        assert_eq!(provider.id, "cloudflare");
+        assert_eq!(provider.primary(), "1.1.1.1");
+
+        provider.next_profile();
+        assert_eq!(provider.primary(), "1.1.1.2");
+
+        provider.next_profile();
+        assert_eq!(provider.primary(), "1.1.1.1");
+
+        provider.previous_profile();
+        assert_eq!(provider.primary(), "1.1.1.2");
     }
 }

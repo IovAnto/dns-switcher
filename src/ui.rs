@@ -1,6 +1,6 @@
 use ratatui::{
     prelude::*,
-    widgets::{Block, Borders, List, ListItem, ListState, Padding, Paragraph},
+    widgets::{Block, Borders, List, ListItem, ListState, Padding, Paragraph, Wrap},
 };
 
 use crate::app::{App, AppMode};
@@ -22,7 +22,6 @@ const BREAKPOINT_COMPACT_HEADER: u16 = 65;
 const BREAKPOINT_STACKED_TOAST: u16 = 60;
 
 pub fn render(frame: &mut Frame, app: &mut App) {
-    // Main screen layout: header, content, footer.
     let screen = frame.area();
     let compact_height = screen.height < 30;
 
@@ -40,7 +39,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     render_provider_list(frame, app, chunks[1]);
     render_footer(frame, app, chunks[2]);
 
-    // Show modal input when adding a custom DNS entry.
     if matches!(
         app.mode,
         AppMode::AddingCustomName | AppMode::AddingCustomIp
@@ -48,7 +46,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         render_input_popup(frame, app);
     }
 
-    // Toast notifications appear above the main layout.
     if app.status_message.is_some() {
         render_status_toast(frame, app, chunks[0], chunks[1]);
     }
@@ -62,12 +59,19 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let compact = area.width < BREAKPOINT_COMPACT_HEADER;
     let (active_name, active_ip) = match &app.active_dns {
         Some(ip) => {
-            let name = app
-                .providers
-                .iter()
-                .find(|p| p.primary == ip || p.secondary == ip)
-                .map(|p| p.name.to_string())
-                .unwrap_or_else(|| "Custom".to_string());
+            let found = app.providers.iter().find_map(|p| {
+                p.profiles
+                    .iter()
+                    .find(|prof| &prof.primary == ip || &prof.secondary == ip)
+                    .map(|prof| {
+                        if p.profiles.len() > 1 && prof.name != "Default" {
+                            format!("{} ({})", p.name, prof.name)
+                        } else {
+                            p.name.clone()
+                        }
+                    })
+            });
+            let name = found.unwrap_or_else(|| "Custom".to_string());
             (name, ip.clone())
         }
         None => ("Checking...".to_string(), "...".to_string()),
@@ -129,14 +133,14 @@ fn render_provider_list(frame: &mut Frame, app: &mut App, area: Rect) {
             let is_active = app
                 .active_dns
                 .as_ref()
-                .map(|ip| ip == provider.primary || ip == provider.secondary)
+                .map(|ip| ip == provider.primary() || ip == provider.secondary())
                 .unwrap_or(false);
 
             let indicator = if is_active { "●" } else { "○" };
 
             let latency = app
                 .latencies
-                .get(provider.id)
+                .get(provider.primary())
                 .map(|ms| format!(" {}ms", ms))
                 .unwrap_or_default();
 
@@ -148,19 +152,7 @@ fn render_provider_list(frame: &mut Frame, app: &mut App, area: Rect) {
                 Style::default()
             };
 
-            let custom_tag = if provider.is_custom {
-                if content_budget < 16 {
-                    " [c]"
-                } else {
-                    " [custom]"
-                }
-            } else {
-                ""
-            };
-
-            let base_label = format!("{}{}", provider.name, custom_tag);
-
-            let label = truncate_with_ellipsis(&base_label, content_budget.max(4));
+            let label = truncate_with_ellipsis(&provider.name, content_budget.max(4));
 
             ListItem::new(Line::from(vec![
                 Span::styled(format!(" {} ", indicator), style),
@@ -203,7 +195,6 @@ fn render_provider_list(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     if narrow {
-        // Keep details visible even on tight layouts.
         let details_height = if area.height >= 16 { 7 } else { 5 };
 
         let rows = Layout::default()
@@ -216,14 +207,12 @@ fn render_provider_list(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    // Split list and details into two columns.
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(area);
 
     frame.render_stateful_widget(list, chunks[0], &mut list_state);
-
     render_provider_details(frame, app, chunks[1], false);
 }
 
@@ -242,74 +231,114 @@ fn truncate_with_ellipsis(input: &str, max_chars: usize) -> String {
 }
 
 fn render_provider_details(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
-    // Show details for the currently selected provider.
     if let Some(provider) = app.selected_provider() {
+        let active_profile = provider.active_profile();
+        let primary_ip = provider.primary();
+        let secondary_ip = provider.secondary();
+
         let latency_text = app
             .latencies
-            .get(provider.id)
+            .get(primary_ip)
             .map(|ms| format!("{} ms", ms))
             .unwrap_or_else(|| "Not tested".to_string());
 
         let ultra_compact = compact && (area.height <= 4 || area.width < 48);
+        let roomy = area.height >= 13;
+        let pad_x = if ultra_compact {
+            0
+        } else if compact || area.width < 50 {
+            1
+        } else {
+            2
+        };
+        let pad_y = if ultra_compact || !roomy { 0 } else { 1 };
 
         let details = if ultra_compact {
             vec![Line::from(vec![
-                Span::styled(provider.name, Style::default().bold()),
+                Span::styled(provider.name.as_str(), Style::default().bold()),
                 Span::raw("  "),
-                Span::styled(provider.primary, Style::default()),
+                Span::styled(primary_ip, Style::default()),
             ])]
         } else if compact {
-            vec![Line::from(vec![
-                Span::styled(provider.name, Style::default().bold()),
+            let mut line_spans = vec![
+                Span::styled(provider.name.as_str(), Style::default().bold()),
                 Span::styled("  ", Style::default()),
-                Span::styled(provider.primary, Style::default()),
-                Span::styled("  ", Style::default()),
-                Span::styled(latency_text, Style::default().fg(colors::MUTED)),
-            ])]
-        } else {
-            let mut details = vec![
-                Line::from(vec![
-                    Span::styled("Name: ", Style::default().fg(colors::MUTED)),
-                    Span::styled(provider.name, Style::default().bold()),
-                ]),
-                Line::from(""),
             ];
+            if provider.profiles.len() > 1 {
+                if let Some(prof) = active_profile {
+                    line_spans.push(Span::styled(
+                        format!("‹{}› ", prof.name),
+                        Style::default().fg(colors::PRIMARY),
+                    ));
+                }
+            }
+            line_spans.push(Span::styled(primary_ip, Style::default()));
+            line_spans.push(Span::styled("  ", Style::default()));
+            line_spans.push(Span::styled(
+                latency_text,
+                Style::default().fg(colors::MUTED),
+            ));
+            vec![Line::from(line_spans)]
+        } else {
+            let mut details = vec![Line::from(vec![
+                Span::styled("Provider:    ", Style::default().fg(colors::MUTED)),
+                Span::styled(provider.name.as_str(), Style::default().bold()),
+            ])];
 
+            if provider.profiles.len() > 1 {
+                let prof_name = active_profile.map(|p| p.name.as_str()).unwrap_or("Default");
+                details.push(Line::from(vec![
+                    Span::styled("Profile:     ", Style::default().fg(colors::MUTED)),
+                    Span::styled(
+                        format!("‹ {} ›", prof_name),
+                        Style::default().fg(colors::PRIMARY).bold(),
+                    ),
+                ]));
+            }
+
+            let desc = active_profile
+                .and_then(|p| p.description.as_deref())
+                .or(provider.description.as_deref());
+            if let Some(d) = desc {
+                details.push(Line::from(vec![
+                    Span::styled("Description: ", Style::default().fg(colors::MUTED)),
+                    Span::styled(d, Style::default().italic()),
+                ]));
+            }
+
+            if roomy {
+                details.push(Line::from(""));
+            }
             details.push(Line::from(vec![
-                Span::styled("Primary: ", Style::default().fg(colors::MUTED)),
-                Span::raw(provider.primary),
+                Span::styled("Primary:     ", Style::default().fg(colors::MUTED)),
+                Span::raw(primary_ip),
             ]));
             details.push(Line::from(vec![
-                Span::styled("Secondary: ", Style::default().fg(colors::MUTED)),
-                Span::raw(provider.secondary),
+                Span::styled("Secondary:   ", Style::default().fg(colors::MUTED)),
+                Span::raw(if secondary_ip.is_empty() {
+                    "-"
+                } else {
+                    secondary_ip
+                }),
             ]));
 
-            details.push(Line::from(""));
+            if roomy {
+                details.push(Line::from(""));
+            }
             details.push(Line::from(vec![
-                Span::styled("Latency: ", Style::default().fg(colors::MUTED)),
+                Span::styled("Latency:     ", Style::default().fg(colors::MUTED)),
                 Span::raw(latency_text),
             ]));
 
             details
         };
 
-        let details_widget = Paragraph::new(details).block(
+        let details_widget = Paragraph::new(details).wrap(Wrap { trim: true }).block(
             Block::default()
                 .title(" Details ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(colors::PRIMARY))
-                .padding(Padding::new(
-                    if ultra_compact {
-                        0
-                    } else if compact {
-                        1
-                    } else {
-                        2
-                    },
-                    1,
-                    1,
-                    1,
-                )),
+                .padding(Padding::new(pad_x, 1, pad_y, pad_y)),
         );
 
         frame.render_widget(details_widget, area);
@@ -320,15 +349,15 @@ fn render_provider_details_strip(frame: &mut Frame, app: &App, area: Rect) {
     if let Some(provider) = app.selected_provider() {
         let latency_text = app
             .latencies
-            .get(provider.id)
+            .get(provider.primary())
             .map(|ms| format!("{}ms", ms))
             .unwrap_or_else(|| "n/a".to_string());
 
         let line = Line::from(vec![
             Span::styled("Details: ", Style::default().fg(colors::MUTED)),
-            Span::styled(provider.name, Style::default().bold()),
+            Span::styled(provider.name.as_str(), Style::default().bold()),
             Span::raw(" "),
-            Span::styled(provider.primary, Style::default().fg(colors::ACTIVE)),
+            Span::styled(provider.primary(), Style::default().fg(colors::ACTIVE)),
             Span::raw("  "),
             Span::styled(latency_text, Style::default().fg(colors::MUTED)),
         ]);
@@ -346,24 +375,19 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         ]
     } else if !app.show_help_footer {
         if let Some(provider) = app.selected_provider() {
-            let (latency_text, quality_text, quality_color) = match app.latencies.get(provider.id) {
-                Some(&ms) => {
-                    let (label, color) = match ms {
-                        0..=35 => ("excelent", Color::Green),
-                        36..=75 => ("good", Color::Cyan),
-                        76..=150 => ("stable", Color::Yellow),
-                        _ => ("slow", Color::Red),
-                    };
-                    (format!("{}ms", ms), label, color)
-                }
-                None => ("N/A".to_string(), "NO TEST", colors::MUTED),
-            };
-
-            let provider_type = if provider.is_custom {
-                "Custom"
-            } else {
-                "System"
-            };
+            let (latency_text, quality_text, quality_color) =
+                match app.latencies.get(provider.primary()) {
+                    Some(&ms) => {
+                        let (label, color) = match ms {
+                            0..=35 => ("excellent", Color::Green),
+                            36..=75 => ("good", Color::Cyan),
+                            76..=150 => ("stable", Color::Yellow),
+                            _ => ("slow", Color::Red),
+                        };
+                        (format!("{}ms", ms), label, color)
+                    }
+                    None => ("N/A".to_string(), "NO TEST", colors::MUTED),
+                };
 
             let mut info = vec![
                 Span::styled(
@@ -377,9 +401,6 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                     app.selected_index + 1,
                     app.providers.len()
                 )),
-                Span::raw(" │ "),
-                Span::styled("Type: ", Style::default().fg(colors::MUTED)),
-                Span::raw(provider_type),
                 Span::raw(" │ "),
                 Span::styled("Speed: ", Style::default().fg(colors::MUTED)),
                 Span::styled(latency_text, Style::default().fg(quality_color).bold()),
@@ -411,27 +432,29 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 Span::raw("Help"),
             ]
         }
-    } else if area.width < 56 {
+    } else if area.width < 60 {
         vec![
             Span::styled(" ↑↓ ", Style::default().fg(colors::PRIMARY).bold()),
-            Span::raw("Nav  "),
-            Span::styled(" Enter ", Style::default().fg(colors::PRIMARY).bold()),
-            Span::raw("Apply  "),
+            Span::raw("Nav "),
+            Span::styled(" ↵ ", Style::default().fg(colors::PRIMARY).bold()),
+            Span::raw("Apply "),
             Span::styled(" h ", Style::default().fg(colors::PRIMARY).bold()),
-            Span::raw("Help  "),
+            Span::raw("Help "),
             Span::styled(" q ", Style::default().fg(colors::PRIMARY).bold()),
             Span::raw("Quit"),
         ]
-    } else if area.width < 90 {
+    } else if area.width < 100 {
         vec![
             Span::styled(" ↑↓ ", Style::default().fg(colors::PRIMARY).bold()),
-            Span::raw("Navigate  "),
+            Span::raw("Nav  "),
+            Span::styled(" ←→ ", Style::default().fg(colors::PRIMARY).bold()),
+            Span::raw("Profile  "),
             Span::styled(" Enter ", Style::default().fg(colors::PRIMARY).bold()),
             Span::raw("Apply  "),
             Span::styled(" t ", Style::default().fg(colors::PRIMARY).bold()),
             Span::raw("Test  "),
-            Span::styled(" a ", Style::default().fg(colors::PRIMARY).bold()),
-            Span::raw("Add  "),
+            Span::styled(" e ", Style::default().fg(colors::PRIMARY).bold()),
+            Span::raw("Edit  "),
             Span::styled(" h ", Style::default().fg(colors::PRIMARY).bold()),
             Span::raw("Help  "),
             Span::styled(" q ", Style::default().fg(colors::PRIMARY).bold()),
@@ -441,12 +464,16 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         vec![
             Span::styled(" ↑↓ ", Style::default().fg(colors::PRIMARY).bold()),
             Span::raw("Navigate  "),
+            Span::styled(" ←→/Tab ", Style::default().fg(colors::PRIMARY).bold()),
+            Span::raw("Profile  "),
             Span::styled(" Enter ", Style::default().fg(colors::PRIMARY).bold()),
             Span::raw("Apply  "),
             Span::styled(" t ", Style::default().fg(colors::PRIMARY).bold()),
-            Span::raw("Test speed  "),
+            Span::raw("Test  "),
+            Span::styled(" e ", Style::default().fg(colors::PRIMARY).bold()),
+            Span::raw("Edit config  "),
             Span::styled(" a ", Style::default().fg(colors::PRIMARY).bold()),
-            Span::raw("Add custom  "),
+            Span::raw("Add  "),
             Span::styled(" d ", Style::default().fg(colors::PRIMARY).bold()),
             Span::raw("Delete  "),
             Span::styled(" r ", Style::default().fg(colors::PRIMARY).bold()),
@@ -469,7 +496,6 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_input_popup(frame: &mut Frame, app: &App) {
-    // Centered modal dialog for custom DNS input.
     let screen = frame.area();
     let area = centered_rect(
         if screen.width < 90 { 80 } else { 50 },
@@ -480,8 +506,8 @@ fn render_input_popup(frame: &mut Frame, app: &App) {
     frame.render_widget(ratatui::widgets::Clear, area);
 
     let (title, placeholder) = match app.mode {
-        AppMode::AddingCustomName => ("Add Custom DNS - Name", "e.g. My DNS"),
-        AppMode::AddingCustomIp => ("Add Custom DNS - IP Address", "e.g. 1.2.3.4 5.6.7.8"),
+        AppMode::AddingCustomName => ("Add DNS Provider - Name", "e.g. My DNS"),
+        AppMode::AddingCustomIp => ("Add DNS Provider - IP Address", "e.g. 1.2.3.4 5.6.7.8"),
         _ => ("", ""),
     };
 
@@ -590,9 +616,9 @@ fn render_help_popup(frame: &mut Frame, app: &App) {
         if screen.height < 15 {
             95
         } else if screen.height < 30 {
-            80
+            85
         } else {
-            50
+            60
         },
         screen,
     );
@@ -602,56 +628,77 @@ fn render_help_popup(frame: &mut Frame, app: &App) {
     let help_lines = vec![
         Line::from(vec![
             Span::styled(
-                "Navigation    ",
+                "Navigation     ",
                 Style::default().fg(colors::PRIMARY).bold(),
             ),
             Span::raw(": ↑/↓, j/k, Home/End"),
         ]),
         Line::from(vec![
             Span::styled(
-                "Apply DNS     ",
+                "Switch Profile ",
+                Style::default().fg(colors::PRIMARY).bold(),
+            ),
+            Span::raw(": ←/→, Tab (when profiles available)"),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "Apply DNS      ",
                 Style::default().fg(colors::PRIMARY).bold(),
             ),
             Span::raw(": Enter"),
         ]),
         Line::from(vec![
             Span::styled(
-                "Test latency  ",
+                "Test Latency   ",
                 Style::default().fg(colors::PRIMARY).bold(),
             ),
             Span::raw(": t"),
         ]),
         Line::from(vec![
             Span::styled(
-                "Add custom    ",
+                "Edit Config    ",
+                Style::default().fg(colors::PRIMARY).bold(),
+            ),
+            Span::raw(": e (opens config.toml in $EDITOR)"),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "Add Provider   ",
                 Style::default().fg(colors::PRIMARY).bold(),
             ),
             Span::raw(": a"),
         ]),
         Line::from(vec![
             Span::styled(
-                "Delete custom ",
+                "Delete Provider",
                 Style::default().fg(colors::PRIMARY).bold(),
             ),
             Span::raw(": d / Delete"),
         ]),
         Line::from(vec![
             Span::styled(
-                "Reset DNS     ",
+                "Reset DNS (ISP)",
                 Style::default().fg(colors::PRIMARY).bold(),
             ),
             Span::raw(": r"),
         ]),
         Line::from(vec![
             Span::styled(
-                "Help          ",
+                "Reset Config   ",
+                Style::default().fg(colors::PRIMARY).bold(),
+            ),
+            Span::raw(": R (Shift+R, restore default template)"),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "Help           ",
                 Style::default().fg(colors::PRIMARY).bold(),
             ),
             Span::raw(": h (toggle)"),
         ]),
         Line::from(vec![
             Span::styled(
-                "Quit          ",
+                "Quit           ",
                 Style::default().fg(colors::PRIMARY).bold(),
             ),
             Span::raw(": q / Esc / Ctrl+C"),
@@ -659,7 +706,7 @@ fn render_help_popup(frame: &mut Frame, app: &App) {
         Line::from(""),
         Line::from(vec![
             Span::styled(
-                "Scroll Help   ",
+                "Scroll Help    ",
                 Style::default().fg(colors::PRIMARY).bold(),
             ),
             Span::raw(": ↑/↓ or j/k"),
@@ -686,7 +733,6 @@ fn render_help_popup(frame: &mut Frame, app: &App) {
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    // Build a centered rectangle using vertical then horizontal splits.
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
