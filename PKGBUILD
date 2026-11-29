@@ -9,7 +9,7 @@ license=('MIT')
 depends=('iwd' 'systemd' 'polkit')
 makedepends=('rust' 'cargo')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/IovAnto/dns-switcher/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('cbd149088102e35e670b3cc20849d8af09591095e2f1d0c37fea2ee7f60e8c0f')
+sha256sums=('e027309b585732ff715ef55e4ebe86f1300bed1275db9d4f8fbd854f2e54baf4')
 
 build() {
     cd "$pkgname-$pkgver"
